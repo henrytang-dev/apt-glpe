@@ -1,6 +1,6 @@
 _target_: src.data.imagenet_module.ImagenetDataModuleWithEntropy
 
-data_dir: ""  # TODO: add! Path to ImageNet dataset 
+data_dir: "~/datasets/imagenet"  # TODO: add! Path to ImageNet dataset 
 train_val_test_split: [0.9, 0.1, 0]  # Split ratios if not using standard ImageNet splits
 img_size: 384
 # Data loading
