@@ -1,0 +1,96 @@
+# @package _global_
+
+defaults:
+  - /model_variant@model: vit_base_patch16_224
+  - /data_variant@data: vit_base_patch16_224
+  - override /data: imagenet
+  - override /model: vit
+  - override /trainer: default
+  - override /callbacks: eval
+
+tags: ["imagenet", "vit_ours", "train", "distill"]
+
+seed: 42
+
+train: true
+test: false
+
+num_scales: 2
+thresholds: [5.5]
+img_size: 224
+patch_size: 16
+
+trainer:
+  accelerator: "gpu"
+  devices: 8
+  precision: "16-mixed"
+  enable_checkpointing: true
+  accumulate_grad_batches: 1
+  max_epochs: 5
+  strategy:
+    _target_: lightning.pytorch.strategies.DDPStrategy
+    find_unused_parameters: true
+    gradient_as_bucket_view: true
+  logger: false
+
+model:
+  label_smoothing: 0.1
+  match_head_shape: true
+  teacher_model_name: "vit_base_patch8_224.augreg2_in21k_ft_in1k"
+  distill_weight: 0.5
+  distill_temp: 1.0
+  net:
+    _target_: src.models.vision_transformer.VisionTransformer
+    img_size: ${img_size}
+    patch_size: ${patch_size}
+    mixed_patch_embed:
+      _target_: src.models.patch_embed.TokenizedZeroConvPatchAttn
+      _partial_: true
+      patch_size: ${patch_size}
+    num_scales: ${num_scales}
+    alpha_schedule: false
+    thresholds: ${thresholds}
+    global_pool: 'token'
+    no_embed_class: false
+    drop_path_rate: 0.1
+    weight_init: 'skip'
+  tokenizer:
+    _target_: src.models.patch_tokenizer.PatchTokenizer
+    base_patch_size: ${patch_size}
+    num_scales: ${num_scales}
+    thresholds: ${thresholds}
+    image_size: ${img_size}
+    method: "entropy"
+    mean: [0.5, 0.5, 0.5]
+    std: [0.5, 0.5, 0.5]
+  compile: false
+  scheduler_cfg:
+    _target_: src.models.optim_utils.CosineSchedulerConfig
+    warmup_epochs: 5
+    total_epochs: 50
+    lr: 5e-4
+    end_lr: 1e-6
+    start_lr: 1e-6
+  optimizer:
+    lr: 1
+    _target_: torch.optim.AdamW
+    _partial_: true
+    betas: [0.9, 0.999]
+    weight_decay: 0.05
+
+data:
+  _target_: src.data.imagenet_module.ImagenetDataModuleWithEntropy
+  img_size: ${img_size}
+  num_scales: ${num_scales}
+  patch_size: ${patch_size}
+  augment:
+    _target_: src.data.imagenet_module.AugmentConfig
+    color_jitter: 0.0
+    auto_augment: 'rand-m9-mstd0.5-inc1'
+    interpolation: 'bicubic'
+    re_prob: 0.25
+    re_mode: 'const'
+    eval_crop_ratio: 0.875
+  batch_size: 32
+  num_workers: 12
+  pin_memory: true

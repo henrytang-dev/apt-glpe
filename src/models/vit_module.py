@@ -3,9 +3,10 @@ import timm
 import warnings
 from timm.data import Mixup
 from timm.loss import SoftTargetCrossEntropy, LabelSmoothingCrossEntropy
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 import ipdb
 import torch
+import torch.nn.functional as F
 import wandb
 from lightning import LightningModule
 from torchmetrics import MaxMetric, MeanMetric
@@ -36,6 +37,9 @@ patch
         train_mix_only: bool = False,
         mixup: Any = None,
         label_smoothing: float = 0.0,
+        teacher_model_name: str = '',
+        distill_weight: float = 0.5,
+        distill_temp: float = 1.0,
     ) -> None:
         """Initialize a `ViTLitModule`.
 
@@ -54,7 +58,7 @@ patch
 
         # Save hyperparameters for checkpointing
         # Wnoder whether we wnat to save the opt 
-        self.save_hyperparameters(logger=False, ignore=['net', 'tokenizer'])
+        self.save_hyperparameters(logger=False, ignore=['net', 'tokenizer', 'teacher_model_name'])
 
         # Init the network and the tokenizer.
         self.net = net
@@ -110,13 +114,25 @@ patch
         if mixup is not None:
             print("Initializing Mixup!!")
             mixup_active = mixup.mixup > 0 or mixup.cutmix > 0. or mixup.cutmix_minmax is not None
-            
+
             if mixup_active:
                 self.mixup_fn = Mixup(
-                    mixup_alpha=mixup.mixup, 
+                    mixup_alpha=mixup.mixup,
                     cutmix_alpha=mixup.cutmix, cutmix_minmax=mixup.cutmix_minmax,
                     prob=mixup.mixup_prob, switch_prob=mixup.mixup_switch_prob, mode=mixup.mixup_mode,
                     label_smoothing=mixup.smoothing, num_classes=mixup.nb_classes)
+
+        # Teacher model for knowledge distillation
+        self.teacher = None
+        self.distill_weight = distill_weight
+        self.distill_temp = distill_temp
+        if teacher_model_name:
+            print(f"Loading teacher model: {teacher_model_name}")
+            self.teacher = timm.create_model(teacher_model_name, pretrained=True)
+            for param in self.teacher.parameters():
+                param.requires_grad = False
+            self.teacher.eval()
+            print("Teacher loaded and frozen.")
 
     def _set_eval_except_mixed_patch(self):
         """Set blocks, patch_embed, and head to eval mode while keeping mixed_patch in train mode."""
@@ -422,8 +438,22 @@ patch
     
         logits, throughput = self.forward(x, input_dict)
         loss = self.criterion(logits, y_mixed)
+
+        if self.teacher is not None:
+            with torch.no_grad():
+                teacher_logits = self.teacher(x)
+            T = self.distill_temp
+            distill_loss = F.kl_div(
+                F.log_softmax(logits / T, dim=-1),
+                F.softmax(teacher_logits / T, dim=-1),
+                reduction='batchmean',
+            ) * (T ** 2)
+            loss = (1.0 - self.distill_weight) * loss + self.distill_weight * distill_loss
+        else:
+            distill_loss = None
+
         preds = torch.argmax(logits, dim=1)
-        return loss, preds, y, logits, retained_frac, throughput
+        return loss, preds, y, logits, retained_frac, throughput, distill_loss
 
     def training_step(
         self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int
@@ -437,7 +467,7 @@ patch
         Returns:
             The training loss
         """
-        loss, preds, targets, logits, retained_frac, throughput = self.model_step(batch)
+        loss, preds, targets, logits, retained_frac, throughput, distill_loss = self.model_step(batch)
 
         # Update metrics
         self.train_loss(loss)
@@ -450,6 +480,8 @@ patch
         self.log("train/acc_top5", self.train_acc_top5, on_step=True, on_epoch=True, prog_bar=True)
         self.log("train/retained_frac", retained_frac, on_step=True, on_epoch=True, prog_bar=True)
         self.log("train/throughput", throughput, on_step=True, on_epoch=True, prog_bar=True)
+        if distill_loss is not None:
+            self.log("train/distill_loss", distill_loss, on_step=True, on_epoch=True, prog_bar=False)
         # Get model outputs and metrics
         # if hasattr(self.net, 'mixed_patch') and hasattr(self.net.mixed_patch, 'merge_ratio'):
         #     merge_ratio = self.net.mixed_patch.merge_ratio_curr.mean().item()
@@ -475,7 +507,7 @@ patch
             batch: The input batch containing (images, labels)
             batch_idx: The index of the current batch
         """
-        loss, preds, targets, logits, retained_frac, throughput = self.model_step(batch)
+        loss, preds, targets, logits, retained_frac, throughput, _ = self.model_step(batch)
 
         # Update metrics
         self.val_loss(loss)
@@ -514,8 +546,8 @@ patch
             batch: The input batch containing (images, labels)
             batch_idx: The index of the current batch
         """
-        loss, preds, targets, logits, retained_frac, throughput = self.model_step(batch)
-        
+        loss, preds, targets, logits, retained_frac, throughput, _ = self.model_step(batch)
+
         # Update metrics
         self.test_loss(loss)
         self.test_acc(preds, targets)
